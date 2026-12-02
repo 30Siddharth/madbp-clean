@@ -87,6 +87,8 @@ class MultiAgentDiffusionPlanner(nn.Module):
         pose_encoder: str = "per_agent",
         count_encoder: str = "mlp",
         agent_pos: str = "learned",
+        max_noise_ratio: float = 3.0,
+        aux_alpha_min: float = 0.1,
     ) -> None:
         super().__init__()
         self.max_agents = max_agents
@@ -100,9 +102,11 @@ class MultiAgentDiffusionPlanner(nn.Module):
         self.lambda_jerk = lambda_jerk
         self.collision_reduction = collision_reduction
         self.boundary_traj_weight = boundary_traj_weight
+        self.max_noise_ratio = max_noise_ratio
+        self.aux_alpha_min = aux_alpha_min
 
         self.scheduler = BoundaryAwareNoiseScheduler(
-            T=diffusion_steps, schedule_type=schedule_type, max_noise_ratio=3.0
+            T=diffusion_steps, schedule_type=schedule_type, max_noise_ratio=max_noise_ratio
         )
         self.time_emb = SinusoidalPosEmb(hid)
         self.ctx_enc = ContextEncoder(
@@ -136,6 +140,13 @@ class MultiAgentDiffusionPlanner(nn.Module):
     # Helpers
     # ------------------------------------------------------------------
 
+    def terminal_signal_fraction(self) -> float:
+        """``sqrt(alpha_bar_T)``: how much clean signal survives at the noisiest training step.
+
+        Algorithm 2 starts sampling from ``N(0, I)``, which matches training only if this is ~0.
+        """
+        return float(self.scheduler.sqrt_ac[-1])
+
     def model_config(self) -> dict:
         """Constructor arguments needed to rebuild this model from a checkpoint."""
         return {
@@ -155,6 +166,8 @@ class MultiAgentDiffusionPlanner(nn.Module):
             "pose_encoder": self.ctx_enc.pose_encoder,
             "count_encoder": self.ctx_enc.count_encoder,
             "agent_pos": self.preprocessor.agent_pos,
+            "max_noise_ratio": self.max_noise_ratio,
+            "aux_alpha_min": self.aux_alpha_min,
         }
 
     def _build_context(
@@ -188,6 +201,7 @@ class MultiAgentDiffusionPlanner(nn.Module):
         active: torch.Tensor | None = None,
         obstacles: torch.Tensor | None = None,
         obstacle_mask: torch.Tensor | None = None,
+        goal_targets: torch.Tensor | None = None,
     ) -> LossOutput:
         """One denoising step on a batch of windows.
 
@@ -195,6 +209,9 @@ class MultiAgentDiffusionPlanner(nn.Module):
         ``[B,N,T,2]`` clean windows; ``n_agents`` ``[B]`` (or ``None`` when
         ``active`` ``[B,N]`` is given). Optional ``obstacles`` ``[B,M,2]`` and
         ``obstacle_mask`` ``[B,M]`` activate the obstacle term of Eq. 7.
+        ``goal_targets`` ``[B,N,2]`` (optional) is the window end point the boundary
+        loss pulls toward when it differs from the goal given as *context* (used when
+        conditioning on the final goal but planning a free-endpoint window).
         """
         if loss_weights is None:
             loss_weights = LossWeights()
@@ -230,24 +247,32 @@ class MultiAgentDiffusionPlanner(nn.Module):
         sqrt_1ma = self.scheduler.sqrt_1mac[t].reshape(-1, 1, 1, 1)
         pred_x0 = (x_noisy - sqrt_1ma * pred_noise) / (sqrt_a + 1e-8)
 
+        # Auxiliary (geometric) losses act on x0_hat = (x_t - sqrt(1-a)*eps)/sqrt(a). Near the
+        # noisiest steps a ~ 0, so x0_hat is a huge, meaningless extrapolation; evaluate those
+        # losses only on samples with alpha_bar_t >= aux_alpha_min (a no-op for the linear schedule).
+        aux_ok = self.scheduler.alphas_cum[t] >= self.aux_alpha_min
+        aux_active = active & aux_ok[:, None]
+        pred_x0 = pred_x0.clamp(-2.0, 2.0)
+
         zero = pred_x0.new_tensor(0.0)
         w_ = loss_weights
         L_b = (
             losses.boundary_loss(
-                pred_x0, starts, goals, active, trajs, traj_weight=self.boundary_traj_weight
+                pred_x0, starts, goals if goal_targets is None else goal_targets, aux_active, trajs,
+                traj_weight=self.boundary_traj_weight
             )
             if w_.boundary > 0.0
             else zero
         )
         L_t = (
-            losses.temporal_consistency_loss(pred_x0, active, self.lambda_jerk)
+            losses.temporal_consistency_loss(pred_x0, aux_active, self.lambda_jerk)
             if w_.temporal > 0.0
             else zero
         )
         L_c = (
             losses.collision_loss(
                 pred_x0,
-                active,
+                aux_active,
                 d_min=self.d_min,
                 obstacles=obstacles,
                 obstacle_mask=obstacle_mask,
@@ -257,8 +282,8 @@ class MultiAgentDiffusionPlanner(nn.Module):
             if w_.collision > 0.0
             else zero
         )
-        L_v = losses.velocity_constraint_loss(pred_x0, active) if w_.velocity > 0.0 else zero
-        L_g = losses.goal_loss(pred_x0, goals, active) if w_.goal > 0.0 else zero
+        L_v = losses.velocity_constraint_loss(pred_x0, aux_active) if w_.velocity > 0.0 else zero
+        L_g = losses.goal_loss(pred_x0, goals, aux_active) if w_.goal > 0.0 else zero
 
         total = (
             w_.denoising * denoising
@@ -294,13 +319,15 @@ class MultiAgentDiffusionPlanner(nn.Module):
         steps: int = 50,
         max_step_size: float | None = None,
         guidance_scale: float = 1.0,
+        pin_goal: bool = True,
         init: str = "gaussian",
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Sample one window ``[B, N, H, 2]`` (normalised coordinates).
 
         The start (index 0) and goal (index -1) of every active agent are
-        re-imposed after each denoising step.
+        re-imposed after each denoising step. With ``pin_goal=False`` only the
+        start is pinned and ``goals`` act purely as conditioning (free end point).
 
         ``init="gaussian"`` draws ``X^K ~ N(0, I)`` exactly as Algorithm 2.
         Because the clamped schedule never reaches pure noise
@@ -322,7 +349,7 @@ class MultiAgentDiffusionPlanner(nn.Module):
         # Start/goal constraints on active slots.
         constraint_mask = torch.zeros(B, self.max_agents, H, dtype=torch.bool, device=device)
         constraint_mask[:, :, 0] = True
-        constraint_mask[:, :, -1] = True
+        constraint_mask[:, :, -1] = bool(pin_goal)
         constraint_mask = constraint_mask & active.unsqueeze(-1)
         constraint_values = torch.zeros(B, self.max_agents, H, 2, device=device)
         constraint_values[:, :, 0] = starts

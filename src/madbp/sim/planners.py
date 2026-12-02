@@ -34,7 +34,8 @@ class MADBPPlanner:
 
     def __init__(self, checkpoint: str, device: str = "cpu", steps: int = 50,
                  init: str = "gaussian", max_step_size: float | None = None,
-                 guidance_scale: float = 1.0, seed: int = 0) -> None:
+                 guidance_scale: float = 1.0, seed: int = 0, use_ema: bool = True,
+                 pin_goal: bool | None = None) -> None:
         import torch
 
         from madbp.models.diffusion import MultiAgentDiffusionPlanner
@@ -49,8 +50,13 @@ class MADBPPlanner:
                 "trainer and cannot be loaded (old v2_2 weights are incompatible)."
             )
         self.model = MultiAgentDiffusionPlanner(**mc).to(self.device)
-        self.model.load_state_dict(ck["model"])
+        use_ema = use_ema and ck.get("ema") is not None
+        self.model.load_state_dict(ck["ema"] if use_ema else ck["model"])
+        self.used_ema = use_ema
         self.model.eval()
+        # checkpoints trained with condition_on="final" expect a free window end point
+        cfg_ck = ck.get("cfg", {}) or {}
+        self.pin_goal = (cfg_ck.get("condition_on", "subgoal") != "final") if pin_goal is None else pin_goal
         self.xy_mean = ck["xy_mean"].float().to(self.device)
         self.xy_std = ck["xy_std"].float().to(self.device)
         self.horizon = self.model.horizon
@@ -85,6 +91,7 @@ class MADBPPlanner:
         out = self.model.sample(
             f, s, g, active=a, steps=self.steps, init=self.init,
             max_step_size=self.max_step_size, guidance_scale=self.guidance_scale,
+            pin_goal=self.pin_goal,
             generator=self.gen,
         )
         w = self._denorm(out[0]).cpu().numpy()

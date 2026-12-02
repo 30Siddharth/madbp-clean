@@ -7,7 +7,9 @@ max_agents: 10          # model capacity (N_max at deployment)
 n_train_max: 4          # largest team seen in training
 horizon: 8              # moving-window size H
 diffusion_steps: 150
-schedule: "linear"
+schedule: "cosine"      # "linear" leaves 86% signal at the noisiest step (see docs/weaknesses_and_plan.md)
+max_noise_ratio: 30.0
+aux_alpha_min: 0.1      # geometric losses only on low-noise samples (cosine schedule)
 cfg_dropout_prob: 0.0   # extras below are OFF by default (not in the paper)
 min_snr_gamma: null
 
@@ -24,6 +26,9 @@ curriculum: "linear_stage"   # +1 agent every stage_epochs (default epochs // n_
 stage_epochs: null
 shuffle_slots: true
 subgoal_mode: "expert"
+condition_on: "subgoal"
+ema_decay: 0.999
+val_every: 10
 d_min_world: 0.1
 d_obs_world: 0.1
 

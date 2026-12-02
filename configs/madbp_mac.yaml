@@ -1,0 +1,47 @@
+# Laptop-scale (Apple silicon) config. Everything the paper config does, scaled down ~20-40x in cost.
+# Run `python scripts/benchmark_train.py --config configs/madbp_mac.yaml --episodes <N>` first and adjust.
+h5_path: "data/navigation_v2_Na_4_T_40_dataset.h5"
+out_dir: "checkpoints"
+run_name: "madbp_mac"
+
+max_agents: 10
+n_train_max: 4
+horizon: 8
+hid: 64                 # 128 in the paper config; 64 is ~4x cheaper
+diffusion_steps: 150
+schedule: "cosine"      # linear leaves 86% signal at the noisiest step -> train/sample mismatch (see docs)
+max_noise_ratio: 30.0   # terminal alpha_bar ~ 1e-3: close to the N(0, I) start of Algorithm 2
+aux_alpha_min: 0.1      # geometric losses only on low-noise samples (cosine schedule)
+cfg_dropout_prob: 0.0
+min_snr_gamma: null
+
+epochs: 300             # paper: 2000
+batch_size: 16
+windows_per_batch: 2    # 2 random windows per batch instead of all 5 (T=40, H=8)
+lr: 3.0e-4
+weight_decay: 1.0e-4
+grad_clip: 1.0
+num_workers: 0          # macOS spawn + HDF5: 0 is the safe setting
+save_every: 25
+device: "auto"          # cuda -> mps -> cpu
+
+curriculum: "linear_stage"
+stage_epochs: 40        # +1 agent every 40 epochs -> 4 agents from epoch 120
+shuffle_slots: true
+subgoal_mode: "expert"
+condition_on: "subgoal"   # try "final" (with pin_goal false at eval) as the free-endpoint ablation
+d_min_world: 0.1
+d_obs_world: 0.1
+
+ema_decay: 0.999
+val_every: 10
+val_batches: 20
+max_minutes: null       # e.g. 240 to stop and save after 4 h, then --resume
+
+loss_weights:
+  denoising: 0.85
+  boundary:  0.025
+  temporal:  0.025
+  collision: 0.10
+  velocity:  0.0
+  goal:      0.0

@@ -265,3 +265,7 @@ If you use this code, please cite the paper:
   year   = {2026}
 }
 ```
+
+## Weaknesses and Mac training plan
+
+See [docs/weaknesses_and_plan.md](docs/weaknesses_and_plan.md) for the paper/code review and a staged plan for training on a Mac (`configs/madbp_mac.yaml`, `scripts/smoke_mac.sh`, `scripts/benchmark_train.py`).
