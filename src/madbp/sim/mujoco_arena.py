@@ -34,7 +34,7 @@ def build_mjcf(max_agents: int, obstacles: np.ndarray, obs_r: float, radius: flo
     p = [
         f'<mujoco model="madbp_arena"><option timestep="{timestep}" gravity="0 0 0" integrator="implicitfast"/>',
         '<visual><global offwidth="960" offheight="960"/><headlight ambient="0.5 0.5 0.5"/></visual>',
-        '<default><geom friction="0 0 0" solref="0.005 1" solimp="0.95 0.99 0.001"/></default>',
+        '<default><geom friction="0 0 0" solref="0.01 1" solimp="0.99 0.99 0.001"/></default>',
         "<worldbody>",
         f'<light pos="0 0 3" dir="0 0 -1" diffuse="0.7 0.7 0.7"/>',
         f'<geom name="floor" type="plane" size="{bound} {bound} 0.1" rgba="0.96 0.96 0.96 1" contype="0" conaffinity="0"/>',
@@ -58,7 +58,7 @@ def build_mjcf(max_agents: int, obstacles: np.ndarray, obs_r: float, radius: flo
                  f'<joint name="x{i}" type="slide" axis="1 0 0"/><joint name="y{i}" type="slide" axis="0 1 0"/>')
         if diffdrive:
             p.append(f'<joint name="yaw{i}" type="hinge" axis="0 0 1"/>')
-        p.append(f'<geom name="g{i}" type="sphere" size="{radius}" mass="1" rgba="0 0 0 0" contype="0" conaffinity="0"/>')
+        p.append(f'<geom name="g{i}" type="sphere" size="{radius}" mass="1" rgba="0 0 0 0" contype="0" conaffinity="0" margin="0.01"/>')
         if diffdrive:
             p.append(f'<geom type="cylinder" size="{radius * 0.95} 0.02" pos="0 0 -{radius * 0.4}" rgba="{col} 1" contype="0" conaffinity="0" mass="0"/>')
             for sgn in (1, -1):  # wheels
@@ -75,6 +75,8 @@ def build_mjcf(max_agents: int, obstacles: np.ndarray, obs_r: float, radius: flo
 
 class _MuJoCoMixin:
     """Shared MuJoCo plumbing; concrete classes call :meth:`_setup_mujoco` last in ``__init__``."""
+
+    hard_obstacles = True  # safety net: project robots out of obstacles/walls after every step
 
     def _setup_mujoco(self, substeps: int, diffdrive: bool, track_width: float = 0.08) -> None:
         import mujoco
@@ -125,6 +127,14 @@ class _MuJoCoMixin:
             self.vel[i] = self.data.qvel[v:v + 2]
             if self._dd:
                 self.theta[i] = (self.data.qpos[q + 2] + np.pi) % (2 * np.pi) - np.pi
+        if self.hard_obstacles and self._project_static():
+            # MuJoCo's soft contacts let a fast robot sink into an obstacle; enforce the hard
+            # constraint and write the corrected pose back into the simulator state.
+            for i in np.flatnonzero(self.active):
+                q, v = self._qadr[i], self._vadr[i]
+                self.data.qpos[q:q + 2] = self.pos[i] - self._park_xy(i)
+                self.data.qvel[v:v + 2] = self.vel[i]
+            self._mj.mj_forward(self.model, self.data)
 
     def make_renderer(self, width: int = 640, height: int = 640):
         """Native MuJoCo offscreen renderer (needs OpenGL; fine on macOS, EGL/OSMesa on Linux)."""

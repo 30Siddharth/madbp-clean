@@ -84,3 +84,23 @@ def test_video_roundtrip(tmp_path):
     run_episode(DiffDriveArena(sc), StraightLinePlanner(8), ExecConfig(subgoal_cap=0.3, max_steps=60), 0, recorder=rec)
     out = save_video(rec, sc, str(tmp_path / "ep.gif"), fps=10)
     assert (tmp_path / "ep.gif").stat().st_size > 1000 and out.endswith(".gif")
+
+
+def test_robots_never_sink_into_obstacles():
+    """Regression: stale push-out directions used to let robots penetrate wall obstacles."""
+    for A in (PointMassArena, __import__("madbp.sim.arena", fromlist=["DiffDriveArena"]).DiffDriveArena):
+        for kind in ("obstacles", "barrier"):
+            for s in range(4):
+                sc = make_scenario(kind, 6, np.random.default_rng(s))
+                ar = A(sc)
+                worst = 0.0
+                for _ in range(1):
+                    from madbp.sim.record import Recorder
+
+                    rec = Recorder(every=1)
+                    run_episode(ar, StraightLinePlanner(8), ExecConfig(subgoal_cap=0.3), s, recorder=rec)
+                    m = ar.radius + ar.obs_r
+                    for f in rec.frames:
+                        p = f["pos"][f["active"]]
+                        worst = max(worst, float((m - np.linalg.norm(p[:, None] - ar.obstacles[None], axis=-1)).max()))
+                assert worst < 0.01, (A.__name__, kind, s, worst)

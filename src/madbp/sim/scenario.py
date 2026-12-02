@@ -87,12 +87,14 @@ def make_scenario(kind: str, n_agents: int, rng: np.random.Generator) -> Scenari
         def side(sign):
             pts = []
             sep = 0.2 if kind == "barrier" else 0.14
+            if n_agents > 6:
+                sep = 0.12
             for _ in range(20000):
                 if len(pts) == n_agents:
                     break
                 p = np.array([rng.uniform(-0.8, 0.8), sign * rng.uniform(0.45, 0.9)])
                 if kind == "corridor":
-                    p = np.array([sign * rng.uniform(0.68, 0.93), rng.uniform(-0.2, 0.2)])
+                    p = np.array([sign * rng.uniform(0.68, 0.93), rng.uniform(-0.55, 0.55)])
                 if all(np.linalg.norm(p - q) > sep for q in pts):
                     pts.append(p)
             if len(pts) < n_agents:

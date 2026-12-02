@@ -90,43 +90,57 @@ class PointMassArena:
         self._resolve()
 
     def _resolve(self) -> None:
-        lim = self.bound - self.radius
-        over = np.abs(self.pos) > lim
-        self.pos = np.clip(self.pos, -lim, lim)
-        self.vel = np.where(over, 0.0, self.vel)
+        """Non-penetration: robot-robot, then hard obstacle/wall constraints (obstacles win)."""
+        for _ in range(4):
+            self._push_pairs()
+            self._project_static()
+
+    def _push_pairs(self) -> None:
         idx = np.flatnonzero(self.active)
-        if len(idx) == 0:
+        if len(idx) < 2:
             return
-        if len(self.obstacles):
-            m = self.radius + self.obs_r
-            for _ in range(2):
-                d = self.pos[idx][:, None, :] - self.obstacles[None]  # [n,K,2]
-                dist = np.linalg.norm(d, axis=-1)
-                hit = dist < m
-                if not hit.any():
+        for _ in range(2):
+            p = self.pos[idx]
+            dist = np.linalg.norm(p[:, None] - p[None], axis=-1)
+            np.fill_diagonal(dist, np.inf)
+            a_, b_ = np.nonzero(np.triu(dist < 2 * self.radius, 1))
+            if len(a_) == 0:
+                return
+            for x, y in zip(a_, b_):
+                i, j = idx[x], idx[y]
+                dv = self.pos[i] - self.pos[j]  # always use CURRENT positions
+                dd = np.linalg.norm(dv)
+                nrm = dv / dd if dd > 1e-9 else np.array([1.0, 0.0])
+                push = 0.5 * (2 * self.radius - dd) * nrm
+                self.pos[i] += push
+                self.pos[j] -= push
+
+    def _project_static(self) -> bool:
+        """Push every active robot out of obstacles and inside the walls. Returns True if anything moved."""
+        moved = False
+        lim = self.bound - self.radius
+        m = self.radius + self.obs_r
+        for i in np.flatnonzero(self.active):
+            for _ in range(8):  # re-evaluate after each push (adjacent discs of a wall interact)
+                changed = False
+                for ax in (0, 1):
+                    if abs(self.pos[i, ax]) > lim:
+                        self.pos[i, ax] = np.sign(self.pos[i, ax]) * lim
+                        self.vel[i, ax] = 0.0
+                        changed = True
+                if len(self.obstacles):
+                    d = self.pos[i] - self.obstacles
+                    dist = np.linalg.norm(d, axis=1)
+                    k = int(np.argmin(dist))  # deepest overlap = nearest centre
+                    if dist[k] < m:
+                        nrm = d[k] / dist[k] if dist[k] > 1e-9 else np.array([1.0, 0.0])
+                        self.pos[i] = self.obstacles[k] + nrm * (m + 1e-6)
+                        self.vel[i] -= min(0.0, self.vel[i] @ nrm) * nrm
+                        changed = True
+                moved |= changed
+                if not changed:
                     break
-                for ii, kk in zip(*np.nonzero(hit)):
-                    i = idx[ii]
-                    nrm = d[ii, kk] / max(dist[ii, kk], 1e-9)
-                    self.pos[i] = self.obstacles[kk] + nrm * m
-                    self.vel[i] -= min(0.0, self.vel[i] @ nrm) * nrm
-        if len(idx) > 1:
-            for _ in range(2):
-                p = self.pos[idx]
-                d = p[:, None] - p[None]
-                dist = np.linalg.norm(d, axis=-1)
-                np.fill_diagonal(dist, np.inf)
-                a_, b_ = np.nonzero(np.triu(dist < 2 * self.radius, 1))
-                if len(a_) == 0:
-                    break
-                for x, y in zip(a_, b_):
-                    i, j = idx[x], idx[y]
-                    dv = self.pos[i] - self.pos[j]
-                    dd = np.linalg.norm(dv)
-                    nrm = dv / dd if dd > 1e-9 else np.array([1.0, 0.0])
-                    push = 0.5 * (2 * self.radius - dd) * nrm
-                    self.pos[i] += push
-                    self.pos[j] -= push
+        return moved
 
     # ---- collision accounting (onset events, tolerance for resolver) ----
     def _account_contacts(self) -> None:
