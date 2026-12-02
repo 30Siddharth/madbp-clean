@@ -23,6 +23,7 @@ from madbp.sim.arena import DiffDriveArena, PointMassArena
 from madbp.sim.record import Recorder
 from madbp.sim.video import save_pixels_video, save_video
 from madbp.sim.executor import ExecConfig, run_episode
+from madbp.sim.orca import ORCAPlanner
 from madbp.sim.planners import MADBPPlanner, StraightLinePlanner
 from madbp.sim.scenario import Event, make_scenario
 
@@ -51,7 +52,7 @@ def add_dynamic_events(sc, rng, max_agents):
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--planner", choices=["madbp", "straight"], default="straight")
+    p.add_argument("--planner", choices=["madbp", "straight", "orca"], default="straight")
     p.add_argument("--checkpoint")
     p.add_argument("--arena", choices=["kinematic", "mujoco"], default="kinematic")
     p.add_argument("--kinds", nargs="+", default=["open", "obstacles", "barrier"])
@@ -89,9 +90,11 @@ def main() -> None:
                                best_of_k=a.best_of_k, collision_guidance=a.collision_guidance)
         cap = None if a.no_pinning_cap else planner.window_disp_world or None
         horizon = planner.horizon
+    elif a.planner == "orca":
+        planner, cap, horizon = ORCAPlanner(8), None, 8
     else:
         planner, cap, horizon = StraightLinePlanner(8), 0.3, 8
-    cfg = ExecConfig(replan_every=horizon - 1, subgoal_cap=cap, safety=a.cbf)
+    cfg = ExecConfig(replan_every=getattr(planner, "replan_every", horizon - 1), subgoal_cap=cap, safety=a.cbf)
 
     rows = []
     for kind in a.kinds:

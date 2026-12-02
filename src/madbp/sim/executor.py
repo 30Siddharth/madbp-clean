@@ -94,7 +94,7 @@ def run_episode(arena, planner, cfg: ExecConfig, seed: int = 0, frame_fn=None, r
         filt = VelocityCBFFilter(arena.radius, arena.obs_r, arena.bound, arena.v_max,
                                  alpha=cfg.cbf_alpha, margin=cfg.cbf_margin, tau=cfg.cbf_tau)
     if hasattr(planner, "set_scene"):  # lets test-time guidance / best-of-K see the obstacles
-        planner.set_scene(arena.obstacles, arena.obs_r, arena.radius)
+        planner.set_scene(arena.obstacles, arena.obs_r, arena.radius, arena.bound)
 
     while step < cfg.max_steps:
         # --- dynamic team changes ---
@@ -126,6 +126,8 @@ def run_episode(arena, planner, cfg: ExecConfig, seed: int = 0, frame_fn=None, r
                 # fixed at episode start and re-rendered only when the team changes
                 frame = frame_fn(arena) if frame_fn else _frame(arena, cfg.frame_size)
                 refresh_frame = False
+            if hasattr(planner, "observe"):  # reactive planners need measured velocities
+                planner.observe(arena.vel)
             t0 = time.perf_counter()
             waypoints = planner.plan(frame, pos, sub, act)
             plan_times.append(getattr(planner, "last_plan_time", None) or (time.perf_counter() - t0))

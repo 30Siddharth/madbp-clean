@@ -78,7 +78,7 @@ class MADBPPlanner:
         self._d_pair = None
         self._d_obs = None
 
-    def set_scene(self, obstacles, obstacle_radius, agent_radius):
+    def set_scene(self, obstacles, obstacle_radius, agent_radius, bound: float = 1.0):
         """Give the planner the static scene (world units) for guidance / best-of-K scoring."""
         torch = self.torch
         self._d_pair = (2 * agent_radius + self.clearance_margin) / self._scale

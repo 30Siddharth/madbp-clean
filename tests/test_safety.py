@@ -77,3 +77,25 @@ def test_teacher_episode_is_clean_and_resampled():
     d = np.linalg.norm(ep["traj"][:, :, None] - ep["traj"][:, None], axis=-1)
     d[:, np.arange(4), np.arange(4)] = np.inf
     assert d.min() > 0.09  # collision-free demonstrations (agent radius 0.05)
+
+
+def test_orca_swaps_head_on_without_contact():
+    from madbp.sim.orca import ORCAPlanner
+    from madbp.sim.scenario import Scenario
+
+    sc = Scenario("swap", np.array([[-0.6, 0.0], [0.6, 0.0]]), np.array([[0.6, 0.0], [-0.6, 0.0]]))
+    r = run_episode(PointMassArena(sc, max_agents=4), ORCAPlanner(8), ExecConfig(replan_every=1, max_steps=300), 0)
+    assert r.success and r.agent_agent_collisions == 0
+
+
+def test_orca_u_normal_points_away_from_the_obstacle():
+    from madbp.sim.orca import orca_u
+
+    p = np.array([0.3, 0.0])
+    # closing head-on at 0.5 m/s: inside the velocity obstacle -> the constraint must demand slowing / swerving
+    u, n = orca_u(p, np.array([0.5, 0.0]), 0.11, 2.0, 0.2)
+    assert n @ np.array([0.5, 0.0]) < n @ (np.array([0.5, 0.0]) + u) + 1e-9  # n . (v + u) is the boundary value
+    assert n @ (2 * p / 2.0) < n @ (np.array([0.5, 0.0]) + u) + 1e-9  # the obstacle's interior is on the infeasible side
+    # at rest, far away: v_rel = 0 is outside the obstacle and already feasible
+    u, n = orca_u(p * 4, np.zeros(2), 0.11, 2.0, 0.2)
+    assert n @ np.zeros(2) >= n @ (np.zeros(2) + u) - 1e-9

@@ -81,3 +81,27 @@ it could not be tested here, so MuJoCo is the physics-based environment and VMAS
 * A **fair MADiff adaptation** (same data, windows, goal conditioning).
 * ORCA/RVO and attention-MAPPO baselines.
 * A real VMAS dynamics arena.
+
+## 8. Baselines added
+
+| Baseline | How to run | What it isolates |
+|---|---|---|
+| Straight line (+ `--cbf`) | `run_sim.py --planner straight [--cbf]` | no reasoning / filter only |
+| ORCA-style | `run_sim.py --planner orca` (`sim/orca.py`) | count-agnostic decentralised classical method (Dykstra solve, not RVO2's LP) |
+| Single-agent diffusion + guidance | train `configs/single_agent_guided.yaml`, then `--collision-guidance g --best-of-k k` | what *joint* training buys over a model with zero inter-agent coupling |
+| All-to-all joint diffusion (MADiff-style) | `configs/madbp_mac.yaml` with `agent_pos: none` | what local attention buys; **not** a faithful MADiff (MADiff puts attention before every decoder block) |
+| Local joint diffusion (ours) | `configs/madbp_local_mac.yaml` | the proposed model |
+
+Not implemented: attention-MAPPO, a faithful MADiff.
+
+Quick check of the reactive baselines (kinematic arena, point robots, 10 seeds, untuned, numbers are noisy):
+
+| planner | open n=4 / 8 | obstacles n=4 / 8 | barrier n=4 / 8 | agent-agent contacts |
+|---|---|---|---|---|
+| straight | 1.00 / 1.00 | 0.80 / 0.80 | 0 / 0 | 0.8-10 per episode |
+| straight + `--cbf` | 1.00 / 0.83* | 0.67 / 0.33* | 0 / 0 | 0 |
+| ORCA-style | 1.00 / 0.70 | 0.90 / 0.20 | 0 / 0 | 0 |
+
+(*6 seeds.) Neither reactive baseline solves barrier scenes (no global planning), and both stall in crowds. That is a fair
+description of these baselines, but it also means they are weak there: report it, and do not tune them to look worse.
+ORCA needs its preferred-velocity jitter (RVO2 does the same): without it, perfectly symmetric head-ons stall.

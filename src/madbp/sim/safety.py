@@ -23,6 +23,29 @@ from __future__ import annotations
 import numpy as np
 
 
+def project_halfplanes(u, cons, iters: int = 20):
+    """Dykstra projection of ``u`` onto ``{v : a . v >= b}`` for every ``(a, b)`` in ``cons``.
+
+    Exact Euclidean projection onto the intersection when it is non-empty; a compromise point otherwise.
+    """
+    if not cons:
+        return u
+    x = np.asarray(u, float).copy()
+    inc = [np.zeros(2) for _ in cons]
+    for _ in range(iters):
+        moved = 0.0
+        for c, (a, b) in enumerate(cons):
+            y = x + inc[c]
+            viol = b - float(a @ y)
+            x_new = y + a * viol / float(a @ a) if viol > 0 else y
+            inc[c] = y - x_new
+            moved += float(np.abs(x_new - x).sum())
+            x = x_new
+        if moved < 1e-9:
+            break
+    return x
+
+
 class VelocityCBFFilter:
     def __init__(self, radius: float, obstacle_radius: float, bound: float, v_max: float,
                  alpha: float = 4.0, margin: float = 0.01, tau: float = 0.2, iters: int = 20,
@@ -65,22 +88,7 @@ class VelocityCBFFilter:
         return cons
 
     def _project(self, u, cons):
-        if not cons:
-            return u
-        x = u.copy()
-        inc = [np.zeros(2) for _ in cons]
-        for _ in range(self.iters):
-            moved = 0.0
-            for c, (a, b) in enumerate(cons):
-                y = x + inc[c]
-                viol = b - float(a @ y)
-                x_new = y + a * viol / float(a @ a) if viol > 0 else y
-                inc[c] = y - x_new
-                moved += float(np.abs(x_new - x).sum())
-                x = x_new
-            if moved < 1e-9:
-                break
-        return x
+        return project_halfplanes(u, cons, self.iters)
 
     def filter(self, pos, vel, target, active, obstacles):
         """Return a filtered waypoint ``pos + v * tau`` (same shape as ``target``)."""
