@@ -1,0 +1,64 @@
+# scalable-local: kNN relative attention + per-agent ego context, laptop-scale (Apple silicon).
+# Same data, schedule and losses as madbp_mac.yaml; only the interaction/conditioning path differs.
+#   python scripts/benchmark_train.py --config configs/madbp_local_mac.yaml --episodes <N>
+#   madbp-train --config configs/madbp_local_mac.yaml --max-minutes 480
+h5_path: "data/navigation_v2_Na_4_T_40_dataset.h5"
+out_dir: "checkpoints"
+run_name: "madbp_local_mac"
+
+max_agents: 10
+n_train_max: 4
+horizon: 8
+hid: 64
+diffusion_steps: 150
+schedule: "cosine"
+max_noise_ratio: 30.0
+aux_alpha_min: 0.1
+cfg_dropout_prob: 0.0
+min_snr_gamma: null
+
+# ---- scalable-local ----
+arch: "local"
+knn_k: 3                    # <= n_train_max - 1: a query sees as many keys at deploy as in training
+neighbor_source: "start"    # "noisy" = DiffLNS-style ranking from the current noisy plan
+k_noise_extra: 0            # >0 widens the neighbourhood at high noise (use with neighbor_source: noisy)
+n_attn_layers: 2
+scene_encoder: "both"       # none | global | patch | both
+patch_px: 16
+patch_half: 0.4             # patch half-width in normalised units (~0.4*3*std world units)
+img_world_bound: null       # set to the world half-extent the frames show (e.g. 1.0) if frames != normalised square
+n_sampler: "uniform"        # random team size in [n_min, n_train_max] per episode (n=1 included)
+n_min: 1
+augment_d4: false           # true: random rotations/reflections; needs square, centred, isotropic data (see docs)
+
+epochs: 300
+batch_size: 16
+windows_per_batch: 2
+lr: 3.0e-4
+weight_decay: 1.0e-4
+grad_clip: 1.0
+num_workers: 0
+save_every: 25
+device: "auto"
+
+curriculum: "none"          # ignored when n_sampler: uniform
+use_curriculum: false
+stage_epochs: 40
+shuffle_slots: true
+subgoal_mode: "expert"
+condition_on: "subgoal"
+d_min_world: 0.1
+d_obs_world: 0.1
+
+ema_decay: 0.999
+val_every: 10
+val_batches: 20
+max_minutes: null
+
+loss_weights:
+  denoising: 0.85
+  boundary:  0.025
+  temporal:  0.025
+  collision: 0.10
+  velocity:  0.0
+  goal:      0.0

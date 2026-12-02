@@ -34,6 +34,9 @@ from torch import nn
 
 from madbp.models import losses
 from madbp.models.context import ContextEncoder
+from madbp.models.ego_context import EgoContextEncoder
+from madbp.models.guidance import collision_push, plan_cost
+from madbp.models.local_attention import LocalAxialPreprocessor
 from madbp.models.masks import resolve_active
 from madbp.models.preprocessor import AxialPreprocessor
 from madbp.models.scheduler import BoundaryAwareNoiseScheduler, SinusoidalPosEmb
@@ -89,8 +92,25 @@ class MultiAgentDiffusionPlanner(nn.Module):
         agent_pos: str = "learned",
         max_noise_ratio: float = 3.0,
         aux_alpha_min: float = 0.1,
+        arch: str = "paper",  # "paper" (all-to-all, global context) | "local" (kNN relative attention, per-agent ego context)
+        knn_k: int | None = 3,  # local: neighbours per agent (<= n_train - 1 so deploy matches training)
+        neighbor_source: str = "start",  # local: "start" | "noisy"
+        k_noise_extra: int = 0,  # local: extra neighbours at the noisiest step
+        n_attn_layers: int = 2,  # local: agent/time attention layers
+        scene_encoder: str = "both",  # local: none | global | patch | both
+        patch_px: int = 16,
+        patch_half: float = 0.4,
+        img_affine: tuple | list | None = None,
     ) -> None:
         super().__init__()
+        if arch not in {"paper", "local"}:
+            raise ValueError(f"arch must be 'paper' or 'local', got {arch!r}")
+        self.arch = arch
+        self.knn_k, self.neighbor_source, self.k_noise_extra = knn_k, neighbor_source, int(k_noise_extra)
+        self.n_attn_layers, self.scene_encoder = n_attn_layers, scene_encoder
+        self.patch_px, self.patch_half = patch_px, patch_half
+        self.img_affine_cfg = None if img_affine is None else [float(v) for v in img_affine]
+        self.pose_encoder_name, self.count_encoder_name, self.agent_pos_name = pose_encoder, count_encoder, agent_pos
         self.max_agents = max_agents
         self.horizon = horizon
         self.state_dim = state_dim
@@ -109,22 +129,32 @@ class MultiAgentDiffusionPlanner(nn.Module):
             T=diffusion_steps, schedule_type=schedule_type, max_noise_ratio=max_noise_ratio
         )
         self.time_emb = SinusoidalPosEmb(hid)
-        self.ctx_enc = ContextEncoder(
-            img_ch,
-            pose_dim=state_dim,
-            hid=hid,
-            max_agents=max_agents,
-            pose_encoder=pose_encoder,
-            count_encoder=count_encoder,
-        )
-        self.preprocessor = AxialPreprocessor(
-            state_dim=state_dim,
-            feat_dim=hid,
-            num_heads=4,
-            max_agents=max_agents,
-            T=horizon,
-            agent_pos=agent_pos,
-        )
+        if arch == "local":
+            self.ctx_enc = EgoContextEncoder(
+                img_ch, pose_dim=state_dim, hid=hid, scene=scene_encoder, patch_px=patch_px,
+                patch_half=patch_half, img_affine=self.img_affine_cfg,
+            )
+            self.preprocessor = LocalAxialPreprocessor(
+                state_dim=state_dim, feat_dim=hid, num_heads=4, T=horizon, k=knn_k,
+                k_noise_extra=k_noise_extra, neighbor_source=neighbor_source, n_layers=n_attn_layers,
+            )
+        else:
+            self.ctx_enc = ContextEncoder(
+                img_ch,
+                pose_dim=state_dim,
+                hid=hid,
+                max_agents=max_agents,
+                pose_encoder=pose_encoder,
+                count_encoder=count_encoder,
+            )
+            self.preprocessor = AxialPreprocessor(
+                state_dim=state_dim,
+                feat_dim=hid,
+                num_heads=4,
+                max_agents=max_agents,
+                T=horizon,
+                agent_pos=agent_pos,
+            )
         self.unet = TrajectoryUNet(
             max_agents=max_agents,
             T=horizon,
@@ -163,11 +193,20 @@ class MultiAgentDiffusionPlanner(nn.Module):
             "lambda_jerk": self.lambda_jerk,
             "collision_reduction": self.collision_reduction,
             "boundary_traj_weight": self.boundary_traj_weight,
-            "pose_encoder": self.ctx_enc.pose_encoder,
-            "count_encoder": self.ctx_enc.count_encoder,
-            "agent_pos": self.preprocessor.agent_pos,
+            "pose_encoder": self.pose_encoder_name,
+            "count_encoder": self.count_encoder_name,
+            "agent_pos": self.agent_pos_name,
             "max_noise_ratio": self.max_noise_ratio,
             "aux_alpha_min": self.aux_alpha_min,
+            "arch": self.arch,
+            "knn_k": self.knn_k,
+            "neighbor_source": self.neighbor_source,
+            "k_noise_extra": self.k_noise_extra,
+            "n_attn_layers": self.n_attn_layers,
+            "scene_encoder": self.scene_encoder,
+            "patch_px": self.patch_px,
+            "patch_half": self.patch_half,
+            "img_affine": self.img_affine_cfg,
         }
 
     def _build_context(
@@ -178,13 +217,28 @@ class MultiAgentDiffusionPlanner(nn.Module):
         active: torch.Tensor,
         dropout: bool = False,
     ) -> torch.Tensor:
-        """``[B, hid]`` context, with optional per-sample CFG dropout in training."""
+        """``[B, hid]`` (paper) or per-agent ``[B, N, hid]`` (local) context, with optional CFG dropout."""
         ctx = self.ctx_enc(frames, starts, goals, active)
         if dropout and self.training and self.cfg_dropout_prob > 0.0:
             B = ctx.size(0)
-            drop = (torch.rand(B, device=ctx.device) < self.cfg_dropout_prob).float().unsqueeze(-1)
-            ctx = (1.0 - drop) * ctx + drop * self.null_ctx.unsqueeze(0)
+            drop = (torch.rand(B, device=ctx.device) < self.cfg_dropout_prob).float()
+            drop = drop.reshape(B, *([1] * (ctx.dim() - 1)))
+            ctx = (1.0 - drop) * ctx + drop * self._null_like(ctx)
         return ctx
+
+    def _null_like(self, ctx: torch.Tensor) -> torch.Tensor:
+        return self.null_ctx.reshape(1, *([1] * (ctx.dim() - 2)), -1).expand_as(ctx)
+
+    def _cond(self, ctx: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        temb = self.time_emb(t)
+        return ctx + (temb.unsqueeze(1) if ctx.dim() == 3 else temb)
+
+    def _pre(self, x, agent_mask, starts, goals, t) -> torch.Tensor:
+        """Run the interaction pre-processor of the configured architecture."""
+        if self.arch == "local":
+            noise_level = 1.0 - self.scheduler.alphas_cum[t]
+            return self.preprocessor(x, agent_mask, starts, goals, noise_level)
+        return self.preprocessor(x, agent_mask)
 
     # ------------------------------------------------------------------
     # Training forward: predicts noise and returns the weighted L_total
@@ -228,9 +282,8 @@ class MultiAgentDiffusionPlanner(nn.Module):
         x_noisy = x_noisy_c.permute(0, 1, 3, 2)  # [B,N,T,2]
         target_noise = noise_c.permute(0, 1, 3, 2)
 
-        feat = self.preprocessor(x_noisy, agent_mask)
-        cond = ctx + self.time_emb(t)
-        pred_noise = self.unet(feat, cond)  # [B,N,T,2]
+        feat = self._pre(x_noisy, agent_mask, starts, goals, t)
+        pred_noise = self.unet(feat, self._cond(ctx, t))  # [B,N,T,2]
 
         # Eq. 2: noise MSE on active agents (optionally Min-SNR weighted).
         se = (pred_noise - target_noise) ** 2
@@ -322,8 +375,17 @@ class MultiAgentDiffusionPlanner(nn.Module):
         pin_goal: bool = True,
         init: str = "gaussian",
         generator: torch.Generator | None = None,
+        collision_guidance: float = 0.0,
+        d_pair: float | None = None,
+        obstacles: torch.Tensor | None = None,
+        obstacle_mask: torch.Tensor | None = None,
+        d_obs: float | None = None,
     ) -> torch.Tensor:
         """Sample one window ``[B, N, H, 2]`` (normalised coordinates).
+
+        ``collision_guidance > 0`` adds an analytic separation push (see
+        :func:`madbp.models.guidance.collision_push`) to the predicted clean trajectory at every
+        step whose ``alpha_bar >= aux_alpha_min``. It is a test-time add-on, not part of the learned model.
 
         The start (index 0) and goal (index -1) of every active agent are
         re-imposed after each denoising step. With ``pin_goal=False`` only the
@@ -344,7 +406,10 @@ class MultiAgentDiffusionPlanner(nn.Module):
         # Call ``model.eval()`` before sampling (BatchNorm / dropout behave differently).
         ctx_cond = self._build_context(frames, starts, goals, active, dropout=False)
         use_cfg = guidance_scale != 1.0
-        ctx_null = self.null_ctx.unsqueeze(0).expand(B, -1) if use_cfg else None
+        ctx_null = self._null_like(ctx_cond) if use_cfg else None
+        guide = collision_guidance > 0.0
+        dp = self.d_min if d_pair is None else d_pair
+        do = self.d_obs if d_obs is None else d_obs
 
         # Start/goal constraints on active slots.
         constraint_mask = torch.zeros(B, self.max_agents, H, dtype=torch.bool, device=device)
@@ -370,14 +435,19 @@ class MultiAgentDiffusionPlanner(nn.Module):
         timesteps = torch.linspace(self.T_steps - 1, 0, steps, device=device).long()
         for i, t in enumerate(timesteps):
             t_b = torch.full((B,), int(t), device=device, dtype=torch.long)
-            feat = self.preprocessor(x, agent_mask)
-            eps = self.unet(feat, ctx_cond + self.time_emb(t_b))
+            feat = self._pre(x, agent_mask, starts, goals, t_b)
+            eps = self.unet(feat, self._cond(ctx_cond, t_b))
             if use_cfg and ctx_null is not None:
-                eps_u = self.unet(feat, ctx_null + self.time_emb(t_b))
+                eps_u = self.unet(feat, self._cond(ctx_null, t_b))
                 eps = eps_u + guidance_scale * (eps - eps_u)
 
             alpha_t = self.scheduler.alphas_cum[t]
             pred_x0 = (x - torch.sqrt(1 - alpha_t) * eps) / torch.sqrt(alpha_t)
+            if guide and float(alpha_t) >= self.aux_alpha_min:
+                pred_x0 = pred_x0 + collision_guidance * collision_push(
+                    pred_x0, active, dp, obstacles, obstacle_mask, do
+                )
+                eps = (x - torch.sqrt(alpha_t) * pred_x0) / torch.sqrt(1 - alpha_t).clamp(min=1e-4)
             if i < len(timesteps) - 1:
                 alpha_n = self.scheduler.alphas_cum[timesteps[i + 1]]
                 x = torch.sqrt(alpha_n) * pred_x0 + torch.sqrt(1 - alpha_n) * eps
@@ -394,3 +464,48 @@ class MultiAgentDiffusionPlanner(nn.Module):
             x = torch.where(cm, constraint_values, x)
 
         return x
+
+    @torch.no_grad()
+    def sample_best_of_k(
+        self,
+        frames: torch.Tensor,
+        starts: torch.Tensor,
+        goals: torch.Tensor,
+        n_agents: torch.Tensor | None = None,
+        *,
+        active: torch.Tensor | None = None,
+        k: int = 4,
+        d_pair: float | None = None,
+        d_obs: float | None = None,
+        obstacles: torch.Tensor | None = None,
+        obstacle_mask: torch.Tensor | None = None,
+        cost_weights: dict | None = None,
+        **sample_kwargs,
+    ) -> torch.Tensor:
+        """Draw ``k`` candidate windows per scene and keep the one with the lowest
+        :func:`madbp.models.guidance.plan_cost` (collisions, obstacle contact, jerk, length).
+
+        Test-time selection only; report it separately from the learned model.
+        """
+        B = frames.size(0)
+        device = frames.device
+        act = resolve_active(n_agents, active, self.max_agents, device)
+        if k <= 1:
+            return self.sample(frames, starts, goals, active=act, d_pair=d_pair, d_obs=d_obs,
+                               obstacles=obstacles, obstacle_mask=obstacle_mask, **sample_kwargs)
+
+        def rep(t):
+            return None if t is None else t.repeat_interleave(k, dim=0)
+
+        out = self.sample(
+            rep(frames), rep(starts), rep(goals), active=rep(act), d_pair=d_pair, d_obs=d_obs,
+            obstacles=rep(obstacles), obstacle_mask=rep(obstacle_mask), **sample_kwargs,
+        )  # [B*k, N, H, 2]
+        cost = plan_cost(
+            out, rep(act), self.d_min if d_pair is None else d_pair,
+            rep(obstacles), rep(obstacle_mask), self.d_obs if d_obs is None else d_obs,
+            **(cost_weights or {}),
+        ).reshape(B, k)
+        best = cost.argmin(dim=1)  # [B]
+        out = out.reshape(B, k, *out.shape[1:])
+        return out[torch.arange(B, device=device), best]

@@ -136,6 +136,7 @@ def collate_fn(
     active_agents: int | None = None,
     shuffle_slots: bool = False,
     generator: torch.Generator | None = None,
+    min_agents: int | None = None,
 ) -> Batch:
     """Pad to ``max_agents`` and (optionally) clamp the active count for the curriculum."""
     B = len(batch)
@@ -155,6 +156,9 @@ def collate_fn(
         Ni = min(int(b["n_agents"]), max_agents)
         if active_agents is not None:
             Ni = min(Ni, int(active_agents))
+        if min_agents is not None:  # variable team size: uniform in [min_agents, Ni] per episode
+            lo = max(1, min(int(min_agents), Ni))
+            Ni = int(torch.randint(lo, Ni + 1, (1,), generator=generator))
         n_agents[i] = Ni
         if shuffle_slots:
             slots = torch.randperm(max_agents, generator=generator)[:Ni]
@@ -180,14 +184,18 @@ def collate_fn(
 class CollateFn:
     """Picklable collate callable (a closure would break DataLoader workers under macOS/Windows spawn)."""
 
-    def __init__(self, max_agents: int, active_agents: int | None, shuffle_slots: bool = False) -> None:
+    def __init__(self, max_agents: int, active_agents: int | None, shuffle_slots: bool = False,
+                 min_agents: int | None = None) -> None:
         self.max_agents = max_agents
         self.active_agents = active_agents
         self.shuffle_slots = shuffle_slots
+        self.min_agents = min_agents
 
     def __call__(self, batch):
-        return collate_fn(batch, self.max_agents, self.active_agents, self.shuffle_slots)
+        return collate_fn(batch, self.max_agents, self.active_agents, self.shuffle_slots,
+                          min_agents=self.min_agents)
 
 
-def make_collate(max_agents: int, active_agents: int | None, shuffle_slots: bool = False) -> Callable:
-    return CollateFn(max_agents, active_agents, shuffle_slots)
+def make_collate(max_agents: int, active_agents: int | None, shuffle_slots: bool = False,
+                 min_agents: int | None = None) -> Callable:
+    return CollateFn(max_agents, active_agents, shuffle_slots, min_agents)

@@ -269,3 +269,9 @@ If you use this code, please cite the paper:
 ## Weaknesses and Mac training plan
 
 See [docs/weaknesses_and_plan.md](docs/weaknesses_and_plan.md) for the paper/code review and a staged plan for training on a Mac (`configs/madbp_mac.yaml`, `scripts/smoke_mac.sh`, `scripts/benchmark_train.py`).
+
+## `scalable-local` branch
+
+Local relative attention, ego-centric context, variable-n training, D4 augmentation, test-time guidance / best-of-K,
+a CBF-style safety filter, a reactive teacher-data generator, and a kinematic-vs-MuJoCo parity check. Everything is
+opt-in; see [docs/new_ideas.md](docs/new_ideas.md). Mac config: `configs/madbp_local_mac.yaml`.

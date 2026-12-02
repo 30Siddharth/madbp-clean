@@ -31,6 +31,22 @@ python scripts/run_sim.py --planner madbp --checkpoint results/smoke/ckpt/smoke_
     --arena kinematic --robot diffdrive --kinds obstacles --n-agents 4 --seeds 2 --steps 10 \
     --video-dir results/smoke/videos --n-videos 1 --out results/smoke/sim.csv
 
+echo "== 5b. scalable-local: train the local-attention / ego-context variant, deploy with CBF + best-of-K =="
+python - <<'PY'
+import yaml
+c = yaml.safe_load(open("configs/madbp_local_mac.yaml"))
+c.update(h5_path="data/toy.h5", run_name="smoke_local", out_dir="results/smoke/ckpt", epochs=3, batch_size=8,
+         save_every=1, val_every=1, val_batches=2, hid=32, num_workers=0, knn_k=2, scene_encoder="both")
+yaml.safe_dump(c, open("results/smoke/toy_local.yaml", "w"))
+PY
+madbp-train --config results/smoke/toy_local.yaml
+python scripts/run_sim.py --planner madbp --checkpoint results/smoke/ckpt/smoke_local_last.pth --device cpu \
+    --arena kinematic --kinds obstacles --n-agents 6 --seeds 2 --steps 10 --cbf --best-of-k 3 \
+    --collision-guidance 0.5 --out results/smoke/sim_local.csv
+
+echo "== 5c. simulator parity (kinematic vs MuJoCo; kinematic only if mujoco is missing) =="
+python scripts/verify_sim_parity.py --seeds 3 --n-agents 2 4
+
 echo "== 6. MuJoCo demo (skipped if mujoco is missing) =="
 python -c "import mujoco" 2>/dev/null && python scripts/demo_mujoco.py --robot diffdrive --kind obstacles --out results/smoke/mujoco_demo.mp4 \
     || echo "mujoco not installed - skipped"

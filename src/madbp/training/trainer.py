@@ -33,6 +33,7 @@ import yaml
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from madbp.data.d4 import augment_batch
 from madbp.data.dataset import NormalizedTrajectoryDataset, make_collate
 from madbp.models.diffusion import LossWeights, MultiAgentDiffusionPlanner
 from madbp.utils.device import get_device
@@ -89,6 +90,20 @@ class TrainConfig:
     log_every: int = 1
     max_minutes: float | None = None  # stop gracefully (and save) after this wall-clock budget
     resume: str | None = None  # path to a *_last.pth / epoch checkpoint
+    # ---- scalable-local additions (all default to the paper behaviour) ----
+    arch: str = "paper"  # "paper" | "local" (kNN relative attention + per-agent ego context)
+    knn_k: int | None = 3  # local: neighbours per agent; keep <= n_train_max - 1
+    neighbor_source: str = "start"  # local: "start" | "noisy"
+    k_noise_extra: int = 0  # local: extra neighbours at the noisiest steps
+    n_attn_layers: int = 2
+    scene_encoder: str = "both"  # local: none | global | patch | both
+    patch_px: int = 16
+    patch_half: float = 0.4  # patch half-width in normalised units
+    img_world_bound: float | None = None  # world half-extent shown by the image (None: image == normalised square)
+    agent_pos: str = "learned"  # paper arch: "learned" | "none" (drop the slot embedding)
+    n_sampler: str = "curriculum"  # "curriculum" | "uniform" (random team size in [n_min, n_train_max] per episode)
+    n_min: int = 1
+    augment_d4: bool = False  # random rotation/reflection (needs images == normalised square, isotropic arena)
     loss_weights: LossWeights = field(default_factory=LossWeights)
 
     @classmethod
@@ -136,7 +151,23 @@ class Trainer:
             min_snr_gamma=cfg.min_snr_gamma,
             d_min=self.train_ds.norm_distance(cfg.d_min_world),
             d_obs=self.train_ds.norm_distance(cfg.d_obs_world),
+            agent_pos=cfg.agent_pos,
+            arch=cfg.arch,
+            knn_k=cfg.knn_k,
+            neighbor_source=cfg.neighbor_source,
+            k_noise_extra=cfg.k_noise_extra,
+            n_attn_layers=cfg.n_attn_layers,
+            scene_encoder=cfg.scene_encoder,
+            patch_px=cfg.patch_px,
+            patch_half=cfg.patch_half,
+            img_affine=self._img_affine(),
         ).to(self.device)
+        if cfg.augment_d4:
+            sx, sy = float(self.train_ds.xy_std[0]), float(self.train_ds.xy_std[1])
+            mu = self.train_ds.xy_mean.abs().max().item()
+            if max(sx, sy) / max(min(sx, sy), 1e-6) > 1.2 or mu > 0.25 * max(sx, sy):
+                print("[warn] augment_d4: the arena looks anisotropic or off-centre "
+                      f"(std={sx:.2f},{sy:.2f}, |mean|={mu:.2f}); rotations then change the data distribution.")
         n_params = sum(p.numel() for p in self.model.parameters())
         sig = self.model.terminal_signal_fraction()
         print(f"[model] {n_params / 1e6:.1f}M parameters on {self.device}; "
@@ -161,6 +192,15 @@ class Trainer:
         self._disp_n = 0
         if cfg.resume:
             self._load(cfg.resume)
+
+    def _img_affine(self):
+        """Image->normalised-coordinate map ``(sx, ox, sy, oy)`` for the local patch encoder."""
+        b = self.cfg.img_world_bound
+        if b is None:
+            return None  # image spans the normalised square
+        d = self.train_ds
+        return (float(3 * d.xy_std[0]) / b, float(d.xy_mean[0]) / b,
+                -float(3 * d.xy_std[1]) / b, -float(d.xy_mean[1]) / b)
 
     # --------------------------------------------------------------
     def n_active(self, epoch: int) -> int:
@@ -325,12 +365,19 @@ class Trainer:
                 num_workers=cfg.num_workers,
                 pin_memory=(self.device.type == "cuda"),
                 persistent_workers=False,
-                collate_fn=make_collate(cfg.max_agents, n_active, cfg.shuffle_slots),
+                collate_fn=make_collate(
+                    cfg.max_agents,
+                    cfg.n_train_max if cfg.n_sampler == "uniform" else n_active,
+                    cfg.shuffle_slots,
+                    min_agents=cfg.n_min if cfg.n_sampler == "uniform" else None,
+                ),
             )
             running = {k: 0.0 for k in LOSS_KEYS}
             n_batches = 0
             for batch in loader:
                 batch = type(batch)(*(x.to(self.device, non_blocking=True) for x in batch))
+                if cfg.augment_d4:
+                    batch = augment_batch(batch)
                 stats = self._train_batch(batch)
                 for k in running:
                     running[k] += stats[k]

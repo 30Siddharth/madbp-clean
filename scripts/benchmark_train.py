@@ -30,9 +30,9 @@ def sync(dev: torch.device) -> None:
         torch.mps.synchronize()
 
 
-def bench(dev, hid, batch, agents, horizon, steps, img, iters, warmup=3, schedule="cosine"):
+def bench(dev, hid, batch, agents, horizon, steps, img, iters, warmup=3, schedule="cosine", **model_kw):
     m = MultiAgentDiffusionPlanner(max_agents=10, horizon=horizon, hid=hid, diffusion_steps=steps,
-                                   schedule_type=schedule, max_noise_ratio=30.0).to(dev)
+                                   schedule_type=schedule, max_noise_ratio=30.0, **model_kw).to(dev)
     n_params = sum(p.numel() for p in m.parameters())
     opt = torch.optim.AdamW(m.parameters(), lr=3e-4)
     B, N = batch, 10
@@ -69,8 +69,10 @@ def main() -> None:
     p.add_argument("--episodes", type=int, default=800, help="training episodes in your dataset")
     p.add_argument("--windows", type=float, default=5, help="windows per batch (T_full // H, or windows_per_batch)")
     p.add_argument("--epochs", type=int, default=300)
+    p.add_argument("--arch", choices=["paper", "local"], default="paper", help="model variant to time")
     p.add_argument("--config", default=None, help="read hid/batch/epochs/windows from a train YAML")
     a = p.parse_args()
+    a.model_kw = {"arch": a.arch}
     if a.config:
         import yaml
 
@@ -79,16 +81,19 @@ def main() -> None:
         a.epochs = cfg.get("epochs", a.epochs)
         a.horizon = cfg.get("horizon", a.horizon)
         a.diffusion_steps = cfg.get("diffusion_steps", a.diffusion_steps)
+        a.arch = cfg.get("arch", a.arch)
+        a.model_kw = {k: cfg[k] for k in ("arch", "knn_k", "neighbor_source", "k_noise_extra", "n_attn_layers",
+                                          "scene_encoder", "patch_px", "patch_half", "agent_pos") if k in cfg}
         if cfg.get("windows_per_batch"):
             a.windows = cfg["windows_per_batch"]
 
     dev = get_device(a.device)
-    print(f"device={dev}  torch={torch.__version__}  agents={a.agents}  img={a.img}px")
+    print(f"device={dev}  torch={torch.__version__}  arch={a.model_kw.get('arch')}  agents={a.agents}  img={a.img}px")
     print(f"{'hid':>4} {'batch':>5} {'params(M)':>10} {'s/iter':>8} {'s/epoch':>9} {'hours for run':>14}")
     for hid in a.hid:
         for bs in a.batch_size:
             try:
-                n, t = bench(dev, hid, bs, a.agents, a.horizon, a.diffusion_steps, a.img, a.iters)
+                n, t = bench(dev, hid, bs, a.agents, a.horizon, a.diffusion_steps, a.img, a.iters, **a.model_kw)
             except RuntimeError as e:  # e.g. out of memory
                 print(f"{hid:>4} {bs:>5}  failed: {str(e)[:70]}")
                 continue

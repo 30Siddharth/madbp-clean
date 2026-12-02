@@ -120,7 +120,10 @@ class TrajectoryUNet(nn.Module):
         # [B,Na,T,D] -> [B*Na, D, T]. A bare ``.view`` here (as in the original
         # v2_2 code) would reinterpret memory and scramble the time/feature axes.
         x = feat.permute(0, 1, 3, 2).reshape(B * Na, D, T)
-        ctx_e = ctx.unsqueeze(1).expand(B, Na, -1).reshape(B * Na, -1)
+        if ctx.dim() == 3:  # per-agent context [B, Na, C]
+            ctx_e = ctx.reshape(B * Na, -1)
+        else:  # shared per-scene context [B, C]
+            ctx_e = ctx.unsqueeze(1).expand(B, Na, -1).reshape(B * Na, -1)
 
         x = self.init_conv(x)
         x1, s1 = self.down1(x, ctx_e)

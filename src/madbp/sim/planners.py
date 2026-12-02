@@ -35,7 +35,8 @@ class MADBPPlanner:
     def __init__(self, checkpoint: str, device: str = "cpu", steps: int = 50,
                  init: str = "gaussian", max_step_size: float | None = None,
                  guidance_scale: float = 1.0, seed: int = 0, use_ema: bool = True,
-                 pin_goal: bool | None = None) -> None:
+                 pin_goal: bool | None = None, best_of_k: int = 1,
+                 collision_guidance: float = 0.0, clearance_margin: float = 0.02) -> None:
         import torch
 
         from madbp.models.diffusion import MultiAgentDiffusionPlanner
@@ -69,6 +70,21 @@ class MADBPPlanner:
             (3 * self.xy_std).mean()
         )
         self.last_plan_time = 0.0
+        # test-time add-ons (off by default): best-of-K selection and analytic collision guidance
+        self.best_of_k, self.collision_guidance = int(best_of_k), float(collision_guidance)
+        self.clearance_margin = clearance_margin
+        self._scale = float((3 * self.xy_std).mean())
+        self._obs = None
+        self._d_pair = None
+        self._d_obs = None
+
+    def set_scene(self, obstacles, obstacle_radius, agent_radius):
+        """Give the planner the static scene (world units) for guidance / best-of-K scoring."""
+        torch = self.torch
+        self._d_pair = (2 * agent_radius + self.clearance_margin) / self._scale
+        self._d_obs = (agent_radius + obstacle_radius + self.clearance_margin) / self._scale
+        obs = torch.as_tensor(obstacles, dtype=torch.float32, device=self.device).reshape(-1, 2)
+        self._obs = self._norm(obs)[None] if len(obs) else None
 
     def _norm(self, xy):
         return ((xy - self.xy_mean) / (3 * self.xy_std)).clamp(-1, 1)
@@ -88,12 +104,16 @@ class MADBPPlanner:
         s = self._norm(torch.as_tensor(pos, dtype=torch.float32, device=d))[None]
         g = self._norm(torch.as_tensor(goals, dtype=torch.float32, device=d))[None]
         a = torch.as_tensor(active, dtype=torch.bool, device=d)[None]
-        out = self.model.sample(
-            f, s, g, active=a, steps=self.steps, init=self.init,
-            max_step_size=self.max_step_size, guidance_scale=self.guidance_scale,
-            pin_goal=self.pin_goal,
-            generator=self.gen,
-        )
+        kw = dict(active=a, steps=self.steps, init=self.init, max_step_size=self.max_step_size,
+                  guidance_scale=self.guidance_scale, pin_goal=self.pin_goal, generator=self.gen)
+        if self._d_pair is not None:
+            kw.update(d_pair=self._d_pair, d_obs=self._d_obs, obstacles=self._obs)
+        if self.collision_guidance > 0:
+            kw["collision_guidance"] = self.collision_guidance
+        if self.best_of_k > 1:
+            out = self.model.sample_best_of_k(f, s, g, k=self.best_of_k, **kw)
+        else:
+            out = self.model.sample(f, s, g, **kw)
         w = self._denorm(out[0]).cpu().numpy()
         self.last_plan_time = time.perf_counter() - t0
         return w

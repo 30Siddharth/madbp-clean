@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 import numpy as np
 
 from madbp.sim.render import render_scenario
+from madbp.sim.safety import VelocityCBFFilter
 
 
 @dataclass
@@ -32,6 +33,10 @@ class ExecConfig:
     ang_gain: float = 6.0  # unicycle tracker: rad/s per rad of heading error
     frame_size: int = 64
     stall_steps: int = 0  # 0 disables early stop
+    safety: bool = False  # CBF-style velocity filter between planner and tracker (madbp.sim.safety)
+    cbf_alpha: float = 4.0
+    cbf_margin: float = 0.01
+    cbf_tau: float = 0.2
 
 
 @dataclass
@@ -84,6 +89,12 @@ def run_episode(arena, planner, cfg: ExecConfig, seed: int = 0, frame_fn=None, r
     n_replans = 0
     min_pair = np.inf
     start_agents = int(arena.active.sum())
+    filt = None
+    if cfg.safety:
+        filt = VelocityCBFFilter(arena.radius, arena.obs_r, arena.bound, arena.v_max,
+                                 alpha=cfg.cbf_alpha, margin=cfg.cbf_margin, tau=cfg.cbf_tau)
+    if hasattr(planner, "set_scene"):  # lets test-time guidance / best-of-K see the obstacles
+        planner.set_scene(arena.obstacles, arena.obs_r, arena.radius)
 
     while step < cfg.max_steps:
         # --- dynamic team changes ---
@@ -125,7 +136,10 @@ def run_episode(arena, planner, cfg: ExecConfig, seed: int = 0, frame_fn=None, r
         k = min(wp_k, waypoints.shape[1] - 1)
         target = waypoints[:, k, :]
         err = target - arena.pos
-        cmd = arena.track(target, *_gains(arena, cfg))
+        cmd_target = target
+        if filt is not None:
+            cmd_target = filt.filter(arena.pos, arena.vel, target, arena.active, arena.obstacles)
+        cmd = arena.track(cmd_target, *_gains(arena, cfg))
         prev = arena.pos.copy()
         arena.step(cmd)
         if recorder is not None:
@@ -165,6 +179,8 @@ def run_episode(arena, planner, cfg: ExecConfig, seed: int = 0, frame_fn=None, r
         n_replans=n_replans,
         min_pair_distance=float(min_pair),
         events_applied=events_applied,
+        extras={"cbf_interventions": filt.n_interventions if filt else 0,
+                "cbf_agent_steps": filt.n_agent_steps if filt else 0},
     )
 
 

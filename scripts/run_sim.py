@@ -72,25 +72,42 @@ def main() -> None:
     p.add_argument("--video-fps", type=int, default=20)
     p.add_argument("--video-backend", choices=["matplotlib", "mujoco"], default="matplotlib",
                    help="matplotlib: top-down plot (no OpenGL); mujoco: native renderer (needs --arena mujoco + GL)")
+    p.add_argument("--layout", choices=["builtin", "vmas"], default="builtin",
+                   help="builtin: numpy generators with VMAS conventions; vmas: draw layouts + context frames "
+                        "from the real VMAS scenario (needs `pip install vmas`; see madbp.sim.vmas_layout)")
+    p.add_argument("--vmas-scenario", default="navigation")
+    p.add_argument("--vmas-invert", action="store_true", help="invert VMAS frame colours to match your dataset")
+    p.add_argument("--cbf", action="store_true", help="enable the CBF-style velocity safety filter")
+    p.add_argument("--best-of-k", type=int, default=1, help="MA-DBP: draw K plans, keep the lowest-cost one")
+    p.add_argument("--collision-guidance", type=float, default=0.0, help="MA-DBP: analytic collision guidance scale")
     p.add_argument("--device", default="cpu")
     p.add_argument("--out", default="results/sim.csv")
     a = p.parse_args()
 
     if a.planner == "madbp":
-        planner = MADBPPlanner(a.checkpoint, a.device, steps=a.steps, init=a.init)
+        planner = MADBPPlanner(a.checkpoint, a.device, steps=a.steps, init=a.init,
+                               best_of_k=a.best_of_k, collision_guidance=a.collision_guidance)
         cap = None if a.no_pinning_cap else planner.window_disp_world or None
         horizon = planner.horizon
     else:
         planner, cap, horizon = StraightLinePlanner(8), 0.3, 8
-    cfg = ExecConfig(replan_every=horizon - 1, subgoal_cap=cap)
+    cfg = ExecConfig(replan_every=horizon - 1, subgoal_cap=cap, safety=a.cbf)
 
     rows = []
     for kind in a.kinds:
         for n in a.n_agents:
             for seed in range(a.seeds):
                 rng = np.random.default_rng(10_000 * seed + n)
+                frame_fn = None
                 try:
-                    sc = make_scenario(kind, n, rng)
+                    if a.layout == "vmas":
+                        from madbp.sim.vmas_layout import vmas_scenario
+
+                        sc, vframe, _env = vmas_scenario(a.vmas_scenario, n, seed, invert=a.vmas_invert)
+                        sc.name = a.vmas_scenario
+                        frame_fn = (lambda _arena, _f=vframe: _f)  # training used frame 0 only
+                    else:
+                        sc = make_scenario(kind, n, rng)
                 except RuntimeError as e:
                     print("skip", kind, n, seed, e)
                     continue
@@ -105,7 +122,7 @@ def main() -> None:
                             raise SystemExit("--video-backend mujoco requires --arena mujoco")
                         mjr = arena.make_renderer()
                     rec = Recorder(every=a.video_every, mj_renderer=mjr)
-                r = run_episode(arena, planner, cfg, seed, recorder=rec)
+                r = run_episode(arena, planner, cfg, seed, frame_fn=frame_fn, recorder=rec)
                 if rec is not None:
                     Path(a.video_dir).mkdir(parents=True, exist_ok=True)
                     stem = f"{a.planner}_{a.robot}_{a.arena}_{kind}_n{n}_s{seed}"
@@ -117,7 +134,8 @@ def main() -> None:
                         save_video(rec, sc, vp, a.video_fps, title=ttl)
                     print("video:", vp)
                 row = r.as_row()
-                row.update(arena=a.arena, robot=a.robot, dynamic=a.dynamic, init=a.init)
+                row.update(arena=a.arena, robot=a.robot, dynamic=a.dynamic, init=a.init, layout=a.layout,
+                           cbf=a.cbf, best_of_k=a.best_of_k, collision_guidance=a.collision_guidance)
                 rows.append(row)
             sub = [r for r in rows if r["kind"] == kind and r["n_agents0"] == n]
             if sub:
