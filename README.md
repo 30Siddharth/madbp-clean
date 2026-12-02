@@ -91,6 +91,17 @@ python scripts/run_sim.py --planner madbp --checkpoint checkpoints/madbp_paper_e
 ```
 This only proves the pipeline runs; a 4-epoch model on random frames plans garbage.
 
+### Just look at the MuJoCo arena (no training, no checkpoint)
+`scripts/demo_mujoco.py` runs one episode with the straight-line baseline, so it needs neither a dataset nor torch:
+```bash
+pip install -e ".[mujoco]"
+python scripts/demo_mujoco.py --robot diffdrive --kind corridor --out results/demo.mp4          # plotted video
+python scripts/demo_mujoco.py --robot diffdrive --kind obstacles --native --out results/native.mp4  # MuJoCo render
+mjpython scripts/demo_mujoco.py --robot diffdrive --kind barrier --viewer                       # live window (macOS: mjpython)
+```
+`--kind` is `open | obstacles | barrier | corridor`; add `--dynamic` to add/remove an agent mid-episode. Only
+`--planner madbp` in `scripts/run_sim.py` needs a trained checkpoint.
+
 ### 1. Test
 ```bash
 pytest            # tests/test_sim.py (no torch needed) + tests/test_smoke.py (torch)
