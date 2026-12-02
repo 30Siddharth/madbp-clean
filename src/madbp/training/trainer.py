@@ -31,6 +31,7 @@ from tqdm import tqdm
 
 from madbp.data.dataset import NormalizedTrajectoryDataset, make_collate
 from madbp.models.diffusion import LossWeights, MultiAgentDiffusionPlanner
+from madbp.utils.device import get_device
 from madbp.training.curriculum import (
     constant_curriculum,
     linear_stage_curriculum,
@@ -85,22 +86,12 @@ class TrainConfig:
         return cls(**cfg)
 
 
-def resolve_device(name: str) -> str:
-    if name != "auto":
-        return name
-    if torch.cuda.is_available():
-        return "cuda"
-    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
-
-
 class Trainer:
     """Moving-window trainer with explicit curriculum injection."""
 
     def __init__(self, cfg: TrainConfig) -> None:
         self.cfg = cfg
-        self.device = torch.device(resolve_device(cfg.device))
+        self.device = get_device(cfg.device)
         Path(cfg.out_dir).mkdir(parents=True, exist_ok=True)
         try:
             from torch.utils.tensorboard import SummaryWriter

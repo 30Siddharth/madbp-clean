@@ -19,7 +19,7 @@ from madbp.sim.scenario import make_scenario
 
 class MADPRunner:
     def __init__(self, scenario, n_agents, max_steps, collision_radius, checkpoint, device,
-                 arena: str = "kinematic") -> None:
+                 arena: str = "kinematic", goal_radius: float = 0.05) -> None:
         if checkpoint is None:
             raise ValueError("MADP runner requires --checkpoint")
         self.kind = scenario
@@ -29,6 +29,7 @@ class MADPRunner:
         self.arena_kind = arena
         self.cfg = ExecConfig(
             max_steps=max_steps,
+            goal_tol=goal_radius,
             replan_every=self.planner.horizon - 1,
             subgoal_cap=self.planner.window_disp_world or None,
         )
