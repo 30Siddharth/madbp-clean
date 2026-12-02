@@ -94,8 +94,8 @@ class BoundaryAwareNoiseScheduler(nn.Module):
             noise = torch.randn_like(x0)
         if x0.dim() != 4:
             raise ValueError(f"Expected x0 of shape [B,Na,2,T], got {tuple(x0.shape)}")
-        a = self.sqrt_ac[t].view(-1, 1, 1, 1)
-        am = self.sqrt_1mac[t].view(-1, 1, 1, 1)
+        a = self.sqrt_ac[t].reshape(-1, 1, 1, 1)
+        am = self.sqrt_1mac[t].reshape(-1, 1, 1, 1)
         x_noisy = a * x0 + am * noise
         return x_noisy, noise
 

@@ -221,13 +221,13 @@ class MultiAgentDiffusionPlanner(nn.Module):
             ac = self.scheduler.alphas_cum[t]
             snr = ac / (1.0 - ac)
             w = torch.minimum(snr, torch.full_like(snr, float(self.min_snr_gamma))) / snr
-            se = se * w.view(B, 1, 1, 1)
+            se = se * w.reshape(B, 1, 1, 1)
         act4 = active[:, :, None, None].expand_as(se)
         denoising = se[act4].mean()
 
         # Predicted clean trajectory, used by every auxiliary loss.
-        sqrt_a = self.scheduler.sqrt_ac[t].view(-1, 1, 1, 1)
-        sqrt_1ma = self.scheduler.sqrt_1mac[t].view(-1, 1, 1, 1)
+        sqrt_a = self.scheduler.sqrt_ac[t].reshape(-1, 1, 1, 1)
+        sqrt_1ma = self.scheduler.sqrt_1mac[t].reshape(-1, 1, 1, 1)
         pred_x0 = (x_noisy - sqrt_1ma * pred_noise) / (sqrt_a + 1e-8)
 
         zero = pred_x0.new_tensor(0.0)
@@ -333,7 +333,7 @@ class MultiAgentDiffusionPlanner(nn.Module):
         if init == "gaussian":
             x = noise
         elif init == "linear":
-            frac = torch.linspace(0.0, 1.0, H, device=device).view(1, 1, H, 1)
+            frac = torch.linspace(0.0, 1.0, H, device=device).reshape(1, 1, H, 1)
             line = starts.unsqueeze(2) * (1 - frac) + goals.unsqueeze(2) * frac
             a_T = self.scheduler.alphas_cum[-1]
             x = torch.sqrt(a_T) * line + torch.sqrt(1 - a_T) * noise

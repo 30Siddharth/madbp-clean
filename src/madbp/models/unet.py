@@ -131,4 +131,4 @@ class TrajectoryUNet(nn.Module):
         x = self.up2(x, s2, ctx_e)
         x = self.up3(x, s1, ctx_e)
         out = self.final_conv(x)  # [B*Na, state_dim, T]
-        return out.view(B, Na, self.state_dim, T).permute(0, 1, 3, 2)
+        return out.reshape(B, Na, self.state_dim, T).permute(0, 1, 3, 2)
